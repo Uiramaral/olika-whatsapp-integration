@@ -152,6 +152,23 @@ válido possível; o ciclo só termina quando o WhatsApp expira a pendência.
   fechava o socket de pareamento com 405/401 logo após gerar o código. O código
   de pareamento só é pedido em socket aberto e da geração atual; socket morto
   não gera tentativa "Connection Closed".
+- `515 Stream Errored (restart required)` é parte do pareamento: o WhatsApp
+  pede para reiniciar o stream logo após o celular confirmar o código. O gateway
+  reconecta em **1,5 s**, zera o backoff e mantém o código já gerado por até
+  5 min. Com backoff longo (192 s no incidente de 01/12), a sessão de pareamento
+  expirava e o socket seguinte caía com `401`.
+- Depois de gerar um código, ele **não é substituído** nas reconexões por até
+  5 min. Antes, cada reconexão pedia outro código, invalidando o anterior
+  enquanto o celular ainda tentava concluir. O reset manual gera um novo na hora.
+- O reset manual (botão **Resetar** / `clear-auth`) zera o contador de
+  tentativas, as falhas consecutivas e a janela de flapping. Sem isso, um novo
+  pareamento herdava o backoff da tentativa anterior (no incidente, o `515`
+  saiu como “tentativa 7” e esperou 192 s).
+- O número do estabelecimento é usado em E.164 (`55` + DDD + `9` + número,
+  ex.: `5571987019420`). O gateway não adiciona nem remove o nono dígito; o
+  Laravel só prefixa `55` quando falta. Se o pareamento falhar, confira no
+  aparelho (WhatsApp → Configurações → perfil) se o número exibido tem o nono
+  dígito e compare com o valor salvo no painel.
 - Se o pareamento falhar repetidamente, verifique no celular
   WhatsApp → Dispositivos conectados e remova entradas antigas “Ubuntu/Chrome”
   (o limite é 4 dispositivos).

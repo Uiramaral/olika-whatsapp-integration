@@ -233,6 +233,8 @@ let socketGeneration = 0;
 let reconnectAttempts = 0;
 let manualStop = false;
 let lastDisconnectInfo = null;
+let ultimoCodigoPareamento = 0;
+let reconexaoApos515 = false;
 let baileysVersion = null;
 let baileysVersionFetchedAt = 0;
 let baileysVersionStale = false;
@@ -954,6 +956,8 @@ const startSock = async (phoneOverride = null) => {
   }
   manualStop = false;
   const generation = ++socketGeneration;
+  const reconexaoApos515Anterior = reconexaoApos515;
+  reconexaoApos515 = false;
 
   const phoneToUse = phoneOverride || loadConfig(); // Sem fallback para .env
 
@@ -1050,6 +1054,10 @@ const startSock = async (phoneOverride = null) => {
 
   if (generation !== socketGeneration) return null;
 
+  // Diagnóstico do pareamento: diferencia sessão já registrada de credencial
+  // parcial deixada por uma tentativa que não concluiu.
+  logger.info(`🔑 [Auth] Credenciais ${state.creds?.registered ? 'registradas' : 'não registradas'}${state.creds?.me?.id ? ` | ${state.creds.me.id}` : ''}.`);
+
   if (globalSock) { try { globalSock.end(); } catch { } }
 
   console.log(`🚀 Iniciando Socket para: ${currentPhone} (v${(version || []).join(".") || 'padrão'})`);
@@ -1105,7 +1113,16 @@ const startSock = async (phoneOverride = null) => {
     isPairingInProgress = true;
     console.log("⏳ Aguardando (3s) para pedir código de pareamento...");
     const pairingGeneration = generation;
+    // Depois de gerar um código, ele é mantido nas reconexões por até 5 min.
+    // Pedir um código novo a cada 20 s invalida o anterior e o celular nunca
+    // consegue concluir; o reset manual zera o estado e gera outro na hora.
+    const manterCodigoAtual = ultimoCodigoPareamento > 0
+      && (Date.now() - ultimoCodigoPareamento) < 5 * 60 * 1000;
     setTimeout(async () => {
+      if (manterCodigoAtual) {
+        console.log(`🔁 Reconexão${reconexaoApos515Anterior ? ' após 515' : ''}: mantendo o código já gerado; aguardando o celular concluir o pareamento.`);
+        return;
+      }
       // Não pede código em socket substituído ou já fechado: a chamada falha
       // com "Connection Closed" e só polui o log.
       if (pairingGeneration !== socketGeneration) return;
@@ -1129,6 +1146,7 @@ const startSock = async (phoneOverride = null) => {
           console.log(`📠 CÓDIGO (${cleanPhone}): ${code?.match(/.{1,4}/g)?.join("-")}`);
           console.log(`#################################################\n`);
           global.currentPairingCode = code;
+          ultimoCodigoPareamento = Date.now();
 
           // Timeout para limpar código expirado (5 minutos)
           setTimeout(() => {
@@ -1168,6 +1186,8 @@ const startSock = async (phoneOverride = null) => {
       consecutiveFailures = 0;
       reconnectAttempts = 0;
       lastDisconnectInfo = null;
+      ultimoCodigoPareamento = 0;
+      reconexaoApos515 = false;
 
       // Registra aberturas para detectar flapping (5 ciclos em 10 min).
       const agoraOpen = Date.now();
@@ -1287,6 +1307,18 @@ const startSock = async (phoneOverride = null) => {
         return;
       }
 
+      // 515 (restart required) é parte do fluxo de pareamento: o WhatsApp pede
+      // para reiniciar o stream logo após o celular confirmar o código. Se o
+      // backoff for longo, a sessão de pareamento expira e o próximo socket
+      // cai com 401. Reconecta rápido e mantém o código já gerado.
+      if (reason === DisconnectReason.restartRequired) {
+        console.log('🔁 [Conexão] 515 restart required: reconectando em 1,5s para concluir o pareamento.');
+        reconexaoApos515 = true;
+        reconnectAttempts = 0;
+        scheduleReconnect(1500, 'restart required (515)');
+        return;
+      }
+
       // LOGOUT REAL (401): único caso que remove credenciais e entra em STANDBY.
       if (ehLogoutReal) {
         if (disconnectWebhookTimer) {
@@ -1322,6 +1354,17 @@ const startSock = async (phoneOverride = null) => {
         // Sem número em memória: o próximo /connect reescreve o session_config.json.
         currentPhone = null;
       } else {
+        // Código de pareamento ativo: mantém reconexões curtas. O código vale
+        // por 5 min e o celular precisa de um socket aberto para concluir; o
+        // backoff exponencial consumiria essa janela (192 s no incidente).
+        const codigoAtivo = ultimoCodigoPareamento > 0
+          && (Date.now() - ultimoCodigoPareamento) < 5 * 60 * 1000;
+        if (isPairingInProgress && codigoAtivo) {
+          console.log('🔁 [Conexão] Código de pareamento ativo: reconectando em 3s sem descartar o código.');
+          scheduleReconnect(3000, 'pareamento com código ativo');
+          return;
+        }
+
         // Qualquer outro código (403/411/440 e não listados) preserva credenciais
         // e continua com backoff; o 440 já retornou no bloco acima.
         const tentativa = reconnectAttempts;
@@ -1792,6 +1835,12 @@ const forceLogout = async () => {
 
   removeConfig(); // APAGA A CONFIG DE NÚMERO
   currentPhone = null;
+  ultimoCodigoPareamento = 0;
+  reconexaoApos515 = false;
+  // Reset manual é um novo pareamento: não herda backoff nem alerta da tentativa anterior.
+  reconnectAttempts = 0;
+  consecutiveFailures = 0;
+  recentOpens.length = 0;
 
   // Não chama startSock() aqui, deixa o sistema em STANDBY
   return { success: true, message: "Sessão resetada. Chame /connect para novo pareamento." };
