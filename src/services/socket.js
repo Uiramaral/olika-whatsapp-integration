@@ -1160,6 +1160,7 @@ const startSock = async (phoneOverride = null) => {
         || null;
       const noDoErro = lastDisconnect?.error?.data || null;
       const tagDoErro = noDoErro?.tag || null;
+      const sessaoRegistrada = Boolean(sock.authState?.creds?.registered);
 
       lastDisconnectInfo = {
         code: reason ?? null,
@@ -1199,7 +1200,13 @@ const startSock = async (phoneOverride = null) => {
       }
 
       // Erros comuns e esperados durante pareamento e restarts do WhatsApp Web (Meta)
-      const isTransientOrPairing = [405, 500, 515, 408, 428, 503].includes(reason) || isPairingInProgress || !sock.authState.creds.registered;
+      const isTransientOrPairing = [405, 500, 515, 408, 428, 503].includes(reason) || isPairingInProgress || !sessaoRegistrada;
+
+      // Logout real só com sessão registrada e mensagem de logout efetivo.
+      // 401 "Connection Failure" durante o pareamento NÃO é logout.
+      const ehLogoutReal = reason === DisconnectReason.loggedOut
+        && sessaoRegistrada
+        && !/connection failure/i.test(motivoReal || '');
 
       if (isTransientOrPairing) {
         if (reason === 500 && /ack/i.test(motivoReal || '')) {
@@ -1239,7 +1246,7 @@ const startSock = async (phoneOverride = null) => {
       }
 
       // LOGOUT REAL (401): único caso que remove credenciais e entra em STANDBY.
-      if (reason === DisconnectReason.loggedOut) {
+      if (ehLogoutReal) {
         if (disconnectWebhookTimer) {
           clearTimeout(disconnectWebhookTimer);
           disconnectWebhookTimer = null;

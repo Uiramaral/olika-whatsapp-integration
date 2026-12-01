@@ -130,9 +130,10 @@ válido possível; o ciclo só termina quando o WhatsApp expira a pendência.
 
 - Códigos `405/500/503/515/408/428` são tratados como transitórios; a sessão é
   preservada e a reconexão continua com backoff (máximo 5 min).
-- Apenas logout real (`401`) ou reset explícito do operador apagam credenciais.
-  Qualquer outro código — inclusive `403/411/440` e não listados — reconecta
-  com credenciais preservadas.
+- Apenas logout real (`401` com sessão registrada e mensagem de logout efetivo)
+  ou reset explícito do operador apagam credenciais. `401 Connection Failure`
+  durante o pareamento é transitório e não apaga nada. Qualquer outro código —
+  inclusive `403/411/440` e não listados — reconecta com credenciais preservadas.
 - Falhas persistentes geram alerta ao Laravel após **8 tentativas sem abrir** ou
   **5 ciclos de abertura/queda em 10 min**, no máximo uma vez a cada 30 min. O
   gateway não entra em STANDBY nem apaga a sessão.
