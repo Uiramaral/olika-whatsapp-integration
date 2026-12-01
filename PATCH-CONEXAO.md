@@ -126,6 +126,22 @@ destrava o servidor. O log traz o `from` para avisar o contato e pedir reenvio.
 Quando o servidor não reentrega e o `<ack>` não traz `from`, não existe ACK
 válido possível; o ciclo só termina quando o WhatsApp expira a pendência.
 
+### 6. Falhas de conexão 405 e versão do WhatsApp Web
+
+- Códigos `405/500/503/515/408/428` são tratados como transitórios; a sessão é
+  preservada e a reconexão continua com backoff (máximo 5 min).
+- Apenas logout real (`401`) ou reset explícito do operador apagam credenciais.
+  Qualquer outro código — inclusive `403/411/440` e não listados — reconecta
+  com credenciais preservadas.
+- Falhas persistentes geram alerta ao Laravel após **8 tentativas sem abrir** ou
+  **5 ciclos de abertura/queda em 10 min**, no máximo uma vez a cada 30 min. O
+  gateway não entra em STANDBY nem apaga a sessão.
+- A versão do WhatsApp Web é atualizada a cada **12 h** e invalidada após
+  `405/503`; a consulta é limitada a **1/min** para não gerar rajada.
+- Reset manual: painel **Resetar** (`/api/whatsapp/clear-auth`) ou
+  `/api/whatsapp/restart`; ambos encerram a sessão e exigem novo pareamento.
+  Para reiniciar sem desvincular, use `/api/whatsapp/restart-session`.
+
 ## Deploy
 
 1. **Crie o volume no Railway** montado em `/app/auth_info_baileys` (serviço do

@@ -232,9 +232,20 @@ let reconnectAttempts = 0;
 let manualStop = false;
 let lastDisconnectInfo = null;
 let baileysVersion = null;
+let baileysVersionFetchedAt = 0;
+let baileysVersionStale = false;
+let baileysVersionFetchBlockedUntil = 0;
 const RECONNECT_BASE_MS = parseInt(process.env.RECONNECT_BASE_MS, 10) || 3000;
-const RECONNECT_MAX_MS = parseInt(process.env.RECONNECT_MAX_MS, 10) || 60000;
+const RECONNECT_MAX_MS = parseInt(process.env.RECONNECT_MAX_MS, 10) || 300000;
 const WATCHDOG_INTERVAL_MS = parseInt(process.env.WATCHDOG_INTERVAL_MS, 10) || 60000;
+const BAILEYS_VERSION_TTL_MS = parseInt(process.env.BAILEYS_VERSION_TTL_MS, 10) || 12 * 60 * 60 * 1000;
+const BAILEYS_VERSION_FETCH_COOLDOWN_MS = parseInt(process.env.BAILEYS_VERSION_FETCH_COOLDOWN_MS, 10) || 60 * 1000;
+const RECONNECT_ALERT_LIMIT = parseInt(process.env.RECONNECT_ALERT_LIMIT, 10) || 8;
+const PERSISTENT_ALERT_COOLDOWN_SECONDS = parseInt(process.env.PERSISTENT_ALERT_COOLDOWN_SECONDS, 10) || 30 * 60;
+const FLAPPING_WINDOW_MS = 10 * 60 * 1000;
+const FLAPPING_LIMIT = 5;
+const persistentFailureAlertCache = new NodeCache();
+const recentOpens = [];
 
 // 🗺️ Mapa LID → JID real (protocolo WhatsApp LID)
 // O WhatsApp usa LIDs (@lid) em vez de JIDs (@s.whatsapp.net) para remetentes externos
@@ -536,6 +547,23 @@ const scheduleReconnect = (delayMs, motivo = '') => {
       });
     }
   }, delay);
+};
+
+// Falha persistente (não é logout): alerta o Laravel e continua reconectando.
+const alertarFalhaPersistente = (motivo) => {
+  if (persistentFailureAlertCache.get('cooldown')) {
+    logger.info(`⏳ [Conexão] Falha persistente já alertada; aguardando cooldown. (${motivo})`);
+    return;
+  }
+
+  persistentFailureAlertCache.set('cooldown', true, PERSISTENT_ALERT_COOLDOWN_SECONDS);
+  logger.error(`🚨 [Conexão] Falha persistente: ${motivo}. Credenciais preservadas; reconexão continua.`);
+
+  axios.post(WEBHOOK_URL, {
+    type: 'shutdown_alert',
+    instance_phone: currentPhone,
+    reason: 'PERSISTENT_FAILURE'
+  }).catch(() => { });
 };
 
 // Vigia: se o WebSocket morrer sem emitir "close", reinicia a sessão.
@@ -958,13 +986,30 @@ const startSock = async (phoneOverride = null) => {
     logger.warn('⚠️ [Auth] Pasta de sessão vazia. Sem volume persistente, todo deploy exigirá novo pareamento.');
   }
 
-  // A versão do WhatsApp Web muda pouco; busca uma vez por processo e evita
-  // que uma falha de rede impeça a criação do socket.
-  if (!baileysVersion) {
-    try {
-      ({ version: baileysVersion } = await fetchLatestBaileysVersion());
-    } catch (e) {
-      logger.warn(`⚠️ [Baileys] Falha ao buscar versão (${e.message}); usando a versão padrão da biblioteca.`);
+  // A versão do WhatsApp Web envelhece. Atualiza por TTL e após 405/503,
+  // limitando a consulta a 1/min para não gerar rajada durante falhas.
+  const versaoExpirada = !baileysVersion
+    || baileysVersionStale
+    || (Date.now() - baileysVersionFetchedAt > BAILEYS_VERSION_TTL_MS);
+
+  if (versaoExpirada) {
+    const agoraVersao = Date.now();
+    if (agoraVersao < baileysVersionFetchBlockedUntil) {
+      logger.info(`⏳ [Baileys] Versão em cache (consulta limitada a 1/min): ${(baileysVersion || []).join('.') || 'padrão'}.`);
+    } else {
+      baileysVersionFetchBlockedUntil = agoraVersao + BAILEYS_VERSION_FETCH_COOLDOWN_MS;
+      try {
+        const versaoAnterior = baileysVersion;
+        const { version: versaoAtual } = await fetchLatestBaileysVersion();
+        baileysVersion = versaoAtual;
+        baileysVersionFetchedAt = Date.now();
+        baileysVersionStale = false;
+        const mudou = !versaoAnterior || versaoAnterior.join('.') !== versaoAtual.join('.');
+        logger.info(`🔎 [Baileys] Versão do WhatsApp Web ${mudou ? 'atualizada' : 'confirmada'}: ${versaoAtual.join('.')}.`);
+      } catch (e) {
+        baileysVersionStale = true;
+        logger.warn(`⚠️ [Baileys] Falha ao buscar versão (${e.message}); usando a última versão conhecida (${(baileysVersion || []).join('.') || 'padrão'}).`);
+      }
     }
   }
   const version = baileysVersion;
@@ -1082,6 +1127,11 @@ const startSock = async (phoneOverride = null) => {
       reconnectAttempts = 0;
       lastDisconnectInfo = null;
 
+      // Registra aberturas para detectar flapping (5 ciclos em 10 min).
+      const agoraOpen = Date.now();
+      recentOpens.push(agoraOpen);
+      while (recentOpens.length && agoraOpen - recentOpens[0] > FLAPPING_WINDOW_MS) recentOpens.shift();
+
       // Cancela webhook pendente de desconexão se reconectou dentro da janela de debounce
       if (disconnectWebhookTimer) {
         clearTimeout(disconnectWebhookTimer);
@@ -1121,6 +1171,12 @@ const startSock = async (phoneOverride = null) => {
 
       logger.warn(`📉 [Conexão] Fechada (${reason ?? 'n/d'})${motivoReal ? `: ${motivoReal}` : ''}${lastDisconnectInfo.ackId ? ` | id=${lastDisconnectInfo.ackId}` : ''}`);
 
+      // 405/503 podem indicar versão do WhatsApp Web defasada; invalida para
+      // a próxima consulta respeitar o cooldown de 1/min.
+      if (reason === 405 || reason === 503) {
+        baileysVersionStale = true;
+      }
+
       if (manualStop) {
         manualStop = false;
         logger.info('⏹️ [Conexão] Fechamento manual; reconexão automática desativada.');
@@ -1143,7 +1199,7 @@ const startSock = async (phoneOverride = null) => {
       }
 
       // Erros comuns e esperados durante pareamento e restarts do WhatsApp Web (Meta)
-      const isTransientOrPairing = [500, 515, 408, 428, 503].includes(reason) || isPairingInProgress || !sock.authState.creds.registered;
+      const isTransientOrPairing = [405, 500, 515, 408, 428, 503].includes(reason) || isPairingInProgress || !sock.authState.creds.registered;
 
       if (isTransientOrPairing) {
         if (reason === 500 && /ack/i.test(motivoReal || '')) {
@@ -1182,26 +1238,25 @@ const startSock = async (phoneOverride = null) => {
         return;
       }
 
-      // LOGOUT MANUAL DETECTADO (401) OU LIMITE DE FALHAS CONSECUTIVAS EM PRODUÇÃO
-      if (reason === DisconnectReason.loggedOut || consecutiveFailures >= MAX_FAILURES) {        if (disconnectWebhookTimer) {
+      // LOGOUT REAL (401): único caso que remove credenciais e entra em STANDBY.
+      if (reason === DisconnectReason.loggedOut) {
+        if (disconnectWebhookTimer) {
           clearTimeout(disconnectWebhookTimer);
           disconnectWebhookTimer = null;
         }
-        console.error("🚨 SESSÃO ENCERRADA (Logout ou Falha Persistente). Resetando credenciais...");
+        console.error("🚨 SESSÃO ENCERRADA (Logout). Resetando credenciais...");
 
-        // Notifica o Laravel
         axios.post(WEBHOOK_URL, {
           type: 'shutdown_alert',
           instance_phone: currentPhone,
-          reason: reason === DisconnectReason.loggedOut ? 'LOGGED_OUT' : 'PERSISTENT_FAILURE'
+          reason: 'LOGGED_OUT'
         }).catch(() => { });
 
-        // Limpeza automática da pasta de sessão corrompida
         const sessionPath = path.join(BASE_AUTH_DIR, currentPhone || '');
         if (currentPhone && fs.existsSync(sessionPath)) {
           try {
             fs.rmSync(sessionPath, { recursive: true, force: true });
-            console.log("🗑️ Pasta de sessão corrompida/antiga removida com sucesso.");
+            console.log("🗑️ Pasta de sessão removida após logout.");
           } catch (fsErr) {
             console.error("Erro ao deletar pasta de sessão:", fsErr.message);
           }
@@ -1213,23 +1268,27 @@ const startSock = async (phoneOverride = null) => {
         reconnectAttempts = 0;
         isConnecting = false;
         isPairingInProgress = false;
-
-        if (reason === DisconnectReason.loggedOut) {
-          console.log("🚫 Logout pelo celular. Entrando em modo STANDBY.");
-          removeConfig();
-        } else {
-          console.log("🔄 Reset automático executado. Aguardando novo comando /connect.");
-        }
-
+        console.log("🚫 Logout pelo celular. Entrando em modo STANDBY.");
+        removeConfig();
         // Sem número em memória: o próximo /connect reescreve o session_config.json.
         currentPhone = null;
       } else {
-        // Backoff exponencial com jitter: 3s, 6s, 12s... até 60s.
-        // Em um ciclo normal (abriu e caiu depois de muito tempo) a tentativa
-        // volta a zero no "open", então a primeira reconexão continua em ~3s.
+        // Qualquer outro código (403/411/440 e não listados) preserva credenciais
+        // e continua com backoff; o 440 já retornou no bloco acima.
         const tentativa = reconnectAttempts;
         reconnectAttempts += 1;
-        const base = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, Math.min(tentativa, 5)));
+
+        if (reconnectAttempts >= RECONNECT_ALERT_LIMIT) {
+          alertarFalhaPersistente(`${reconnectAttempts} tentativas sem abrir`);
+        }
+
+        const agoraFechamento = Date.now();
+        while (recentOpens.length && agoraFechamento - recentOpens[0] > FLAPPING_WINDOW_MS) recentOpens.shift();
+        if (recentOpens.length >= FLAPPING_LIMIT) {
+          alertarFalhaPersistente(`flapping (${recentOpens.length} aberturas em 10 min)`);
+        }
+
+        const base = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, Math.min(tentativa, 8)));
         const delay = base + Math.floor(Math.random() * 500);
         scheduleReconnect(delay, `tentativa ${tentativa + 1}`);
       }
