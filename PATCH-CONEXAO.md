@@ -139,9 +139,22 @@ válido possível; o ciclo só termina quando o WhatsApp expira a pendência.
   gateway não entra em STANDBY nem apaga a sessão.
 - A versão do WhatsApp Web é atualizada a cada **12 h** e invalidada após
   `405/503`; a consulta é limitada a **1/min** para não gerar rajada.
+- A fonte preferida é a revisão servida pelo próprio WhatsApp Web
+  (`sw.js` → `fetchLatestWaWebVersion`); a versão do repositório do Baileys
+  (`fetchLatestBaileysVersion`) é apenas fallback. As duas funções não lançam
+  erro: o resultado só é aceito com `isLatest: true`. Sem versão confirmada, o
+  gateway usa a última conhecida.
 - Reset manual: painel **Resetar** (`/api/whatsapp/clear-auth`) ou
   `/api/whatsapp/restart`; ambos encerram a sessão e exigem novo pareamento.
   Para reiniciar sem desvincular, use `/api/whatsapp/restart-session`.
+- O pareamento usa `Browsers.macOS('Chrome')` (`Mac OS`/`Chrome 14.4.1`). O
+  descritor antigo `Ubuntu/Chrome 20.0.04` foi removido porque o WhatsApp
+  fechava o socket de pareamento com 405/401 logo após gerar o código. O código
+  de pareamento só é pedido em socket aberto e da geração atual; socket morto
+  não gera tentativa "Connection Closed".
+- Se o pareamento falhar repetidamente, verifique no celular
+  WhatsApp → Dispositivos conectados e remova entradas antigas “Ubuntu/Chrome”
+  (o limite é 4 dispositivos).
 
 ## Deploy
 

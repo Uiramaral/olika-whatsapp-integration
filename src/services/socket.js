@@ -3,6 +3,8 @@ const {
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
+  Browsers,
   makeCacheableSignalKeyStore,
 } = require("@whiskeysockets/baileys");
 const P = require("pino");
@@ -983,7 +985,7 @@ const startSock = async (phoneOverride = null) => {
   })();
   logger.info(`🔐 [Auth] Sessão em ${sessionPath} (${arquivosSessao} arquivo(s)).`);
   if (arquivosSessao === 0) {
-    logger.warn('⚠️ [Auth] Pasta de sessão vazia. Sem volume persistente, todo deploy exigirá novo pareamento.');
+    logger.warn('⚠️ [Auth] Pasta de sessão vazia (primeiro pareamento ou credenciais removidas).');
   }
 
   // A versão do WhatsApp Web envelhece. Atualiza por TTL e após 405/503,
@@ -998,17 +1000,45 @@ const startSock = async (phoneOverride = null) => {
       logger.info(`⏳ [Baileys] Versão em cache (consulta limitada a 1/min): ${(baileysVersion || []).join('.') || 'padrão'}.`);
     } else {
       baileysVersionFetchBlockedUntil = agoraVersao + BAILEYS_VERSION_FETCH_COOLDOWN_MS;
-      try {
-        const versaoAnterior = baileysVersion;
-        const { version: versaoAtual } = await fetchLatestBaileysVersion();
-        baileysVersion = versaoAtual;
+      const versaoAnterior = baileysVersion;
+      let escolhida = null;
+      let fonte = null;
+      let ultimoErro = null;
+
+      // A versão embutida no Baileys envelhece e o WhatsApp recusa a conexão
+      // (405/428). Prefere a revisão que o próprio WhatsApp Web está servindo;
+      // as funções não lançam erro, então é obrigatório conferir isLatest.
+      const tentativasDeVersao = [
+        { nome: 'WhatsApp Web (sw.js)', buscar: fetchLatestWaWebVersion },
+        { nome: 'Baileys (master)', buscar: fetchLatestBaileysVersion },
+      ];
+
+      for (const { nome, buscar } of tentativasDeVersao) {
+        if (typeof buscar !== 'function') continue;
+        try {
+          const resultado = await buscar();
+          if (resultado?.isLatest && Array.isArray(resultado.version)) {
+            escolhida = resultado.version;
+            fonte = nome;
+            break;
+          }
+          ultimoErro = resultado?.error?.message || 'versão não confirmada como atual';
+          logger.warn(`⚠️ [Baileys] ${nome} não confirmou a versão atual: ${ultimoErro}`);
+        } catch (e) {
+          ultimoErro = e.message;
+          logger.warn(`⚠️ [Baileys] Falha ao consultar ${nome}: ${e.message}`);
+        }
+      }
+
+      if (escolhida) {
+        baileysVersion = escolhida;
         baileysVersionFetchedAt = Date.now();
         baileysVersionStale = false;
-        const mudou = !versaoAnterior || versaoAnterior.join('.') !== versaoAtual.join('.');
-        logger.info(`🔎 [Baileys] Versão do WhatsApp Web ${mudou ? 'atualizada' : 'confirmada'}: ${versaoAtual.join('.')}.`);
-      } catch (e) {
+        const mudou = !versaoAnterior || versaoAnterior.join('.') !== escolhida.join('.');
+        logger.info(`🔎 [Baileys] Versão do WhatsApp Web ${mudou ? 'atualizada' : 'confirmada'} via ${fonte}: ${escolhida.join('.')}.`);
+      } else {
         baileysVersionStale = true;
-        logger.warn(`⚠️ [Baileys] Falha ao buscar versão (${e.message}); usando a última versão conhecida (${(baileysVersion || []).join('.') || 'padrão'}).`);
+        logger.warn(`⚠️ [Baileys] Sem versão atual confirmada (${ultimoErro || 'motivo desconhecido'}); usando a última versão conhecida (${(baileysVersion || []).join('.') || 'padrão'}).`);
       }
     }
   }
@@ -1032,7 +1062,9 @@ const startSock = async (phoneOverride = null) => {
       creds: state.creds,
       keys: makeCacheableSignalKeyStore(state.keys, P({ level: "silent" })),
     },
-    browser: ["Ubuntu", "Chrome", "20.0.04"],
+    // O WhatsApp rejeita descritores antigos no pareamento (405 Connection
+    // Failure). Usa o mesmo descritor do Baileys atual (Mac OS/Chrome 14.4.1).
+    browser: Browsers.macOS('Chrome'),
     // Padrão false: mantém o aparelho recebendo notificações push (recomendação do Baileys).
     // Pode ser reativado via MARK_ONLINE_ON_CONNECT=true sem alterar código.
     markOnlineOnConnect: process.env.MARK_ONLINE_ON_CONNECT === 'true',
@@ -1072,7 +1104,16 @@ const startSock = async (phoneOverride = null) => {
   if (!sock.authState.creds.registered) {
     isPairingInProgress = true;
     console.log("⏳ Aguardando (3s) para pedir código de pareamento...");
+    const pairingGeneration = generation;
     setTimeout(async () => {
+      // Não pede código em socket substituído ou já fechado: a chamada falha
+      // com "Connection Closed" e só polui o log.
+      if (pairingGeneration !== socketGeneration) return;
+      if (sock.ws?.isClosed === true) {
+        console.log("⚠️ Socket fechado antes de pedir o código; aguardando a reconexão.");
+        return;
+      }
+
       const cleanPhone = String(currentPhone || '').replace(/\D/g, '');
       if (!cleanPhone) {
         console.error("❌ Telefone inválido para solicitar código de pareamento.");
@@ -1080,6 +1121,7 @@ const startSock = async (phoneOverride = null) => {
       }
 
       for (let attempt = 1; attempt <= 3; attempt++) {
+        if (pairingGeneration !== socketGeneration) return;
         try {
           console.log(`📱 Tentativa ${attempt}/3 de solicitar código para ${cleanPhone}...`);
           const code = await sock.requestPairingCode(cleanPhone);
