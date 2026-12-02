@@ -251,6 +251,23 @@ const FLAPPING_LIMIT = 5;
 const persistentFailureAlertCache = new NodeCache();
 const recentOpens = [];
 
+// 🛡️ Integridade do reset: escritas de credenciais são bloqueadas durante a
+// limpeza, e as promessas em andamento são aguardadas antes de apagar.
+const pendingCredsWrites = new Set();
+let credsWriteEnabled = true;
+
+// Sessão registrada inválida: 401 "Connection Failure" repetido com credencial
+// registrada não é logout nem transitório. Alerta cedo e pausa após o limite,
+// sempre preservando as credenciais.
+let invalidSessionFailures = 0;
+let invalidSessionFirstAt = 0;
+let invalidSessionPaused = false;
+let openedSinceStart = false;
+const invalidSessionAlertCache = new NodeCache();
+const INVALID_SESSION_ALERT_AFTER = parseInt(process.env.INVALID_SESSION_ALERT_AFTER, 10) || 3;
+const INVALID_SESSION_PAUSE_AFTER = parseInt(process.env.INVALID_SESSION_PAUSE_AFTER, 10) || 8;
+const INVALID_SESSION_WINDOW_MS = 15 * 60 * 1000;
+
 // 🗺️ Mapa LID → JID real (protocolo WhatsApp LID)
 // O WhatsApp usa LIDs (@lid) em vez de JIDs (@s.whatsapp.net) para remetentes externos
 // Este mapa é populado via contacts.upsert e usado para resolver o número real
@@ -293,6 +310,32 @@ const RAW_MESSAGE_CACHE_MAX = 10000;
 const STUCK_ID_TTL_MS = 12 * 60 * 60 * 1000;
 const rawMessageCache = new Map(); // id -> { node, at }
 const stuckMessageIds = new Map(); // id -> { at, motivo }
+
+// Idempotência local: reduz chamadas duplicadas ao Laravel. Não descarta
+// mensagens por idade; a defesa principal é o claim persistente no banco.
+const PROCESSED_MESSAGE_TTL_MS = 24 * 60 * 60 * 1000;
+const PROCESSED_MESSAGE_MAX = 5000;
+const processedMessageIds = new Map(); // id -> at
+
+const mensagemJaProcessada = (messageId, agora = Date.now()) => {
+  if (!messageId) return false;
+  const vistoEm = processedMessageIds.get(messageId);
+  if (!vistoEm) return false;
+  if (agora - vistoEm > PROCESSED_MESSAGE_TTL_MS) {
+    processedMessageIds.delete(messageId);
+    return false;
+  }
+  return true;
+};
+
+const marcarMensagemProcessada = (messageId, agora = Date.now()) => {
+  if (!messageId) return;
+  processedMessageIds.set(messageId, agora);
+  if (processedMessageIds.size > PROCESSED_MESSAGE_MAX) {
+    const maisAntigo = processedMessageIds.keys().next().value;
+    if (maisAntigo) processedMessageIds.delete(maisAntigo);
+  }
+};
 
 logger.info(`🧩 [Baileys] Patch de ACK: ${patchAckAplicado ? 'aplicado' : 'AUSENTE'}`);
 if (!patchAckAplicado) {
@@ -530,6 +573,11 @@ const registrarDiagnosticoRaw = (sock) => {
 
 // Agenda uma única reconexão, ignorando timers de sockets que já foram trocados.
 const scheduleReconnect = (delayMs, motivo = '') => {
+  if (invalidSessionPaused) {
+    logger.warn('⏸️ [Conexão] Reconexão ignorada: sessão inválida pausada; aguarde Resetar/Conectar.');
+    return;
+  }
+
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
@@ -567,6 +615,22 @@ const alertarFalhaPersistente = (motivo) => {
     type: 'shutdown_alert',
     instance_phone: currentPhone,
     reason: 'PERSISTENT_FAILURE'
+  }).catch(() => { });
+};
+
+// Sessão registrada inválida: alerta o Laravel com motivo próprio, sem apagar
+// credenciais e respeitando cooldown para não gerar rajada de alertas.
+const alertarSessaoInvalida = (tentativas) => {
+  if (invalidSessionAlertCache.get('cooldown')) {
+    logger.info(`⏳ [Conexão] Alerta de sessão inválida já enviado; aguardando cooldown. (${tentativas})`);
+    return;
+  }
+  invalidSessionAlertCache.set('cooldown', true, 30 * 60);
+  logger.error(`🚨 [Conexão] Sessão registrada inválida (${tentativas} falhas 401). Credenciais preservadas; alerta enviado.`);
+  axios.post(WEBHOOK_URL, {
+    type: 'shutdown_alert',
+    instance_phone: currentPhone,
+    reason: 'INVALID_SESSION'
   }).catch(() => { });
 };
 
@@ -956,6 +1020,10 @@ const startSock = async (phoneOverride = null) => {
   }
   manualStop = false;
   const generation = ++socketGeneration;
+  // Habilita a escrita somente depois de a geração avançar: eventos do socket
+  // antigo falham na guarda antes de poderem gravar credenciais.
+  credsWriteEnabled = true;
+  openedSinceStart = false;
   const reconexaoApos515Anterior = reconexaoApos515;
   reconexaoApos515 = false;
 
@@ -1182,6 +1250,10 @@ const startSock = async (phoneOverride = null) => {
       isConnecting = false;
       global.isConnecting = false; // ✅ Libera o flag global usado pelo app.js (evita 429 permanente)
       isPairingInProgress = false;
+      openedSinceStart = true;
+      invalidSessionFailures = 0;
+      invalidSessionFirstAt = 0;
+      invalidSessionPaused = false;
       global.currentPairingCode = null;
       consecutiveFailures = 0;
       reconnectAttempts = 0;
@@ -1259,6 +1331,32 @@ const startSock = async (phoneOverride = null) => {
         }).catch(() => { });
         scheduleReconnect(300000, 'conflito de sessão');
         return;
+      }
+
+      // Sessão registrada inválida: 401 "Connection Failure" repetido sem nenhuma
+      // abertura não é logout nem transitório. Alerta cedo e pausa após o limite,
+      // sem apagar credenciais.
+      const ehSessaoInvalida = reason === DisconnectReason.loggedOut
+        && sessaoRegistrada
+        && /connection failure/i.test(motivoReal || '')
+        && !openedSinceStart;
+      if (ehSessaoInvalida) {
+        const agora = Date.now();
+        if (!invalidSessionFirstAt || agora - invalidSessionFirstAt > INVALID_SESSION_WINDOW_MS) {
+          invalidSessionFailures = 0;
+          invalidSessionFirstAt = agora;
+        }
+        invalidSessionFailures += 1;
+
+        if (invalidSessionFailures === INVALID_SESSION_ALERT_AFTER) {
+          alertarSessaoInvalida(invalidSessionFailures);
+        }
+
+        if (invalidSessionFailures >= INVALID_SESSION_PAUSE_AFTER) {
+          invalidSessionPaused = true;
+          logger.error(`⏸️ [Conexão] Sessão inválida após ${invalidSessionFailures} falhas. Reconexões pausadas; use Resetar/Conectar.`);
+          return;
+        }
       }
 
       // Erros comuns e esperados durante pareamento e restarts do WhatsApp Web (Meta)
@@ -1389,6 +1487,8 @@ const startSock = async (phoneOverride = null) => {
 
   // Eventos Mantidos - Orquestração Completa de IA e detecção de envio humano externo
   sock.ev.on("messages.upsert", async ({ messages, type: upsertType }) => {
+    // Eventos de um socket substituído não devem gerar resposta nem efeito externo.
+    if (generation !== socketGeneration) return;
     for (const incomingMessage of (messages || [])) {
       await (async () => {
         if (!incomingMessage?.key) {
@@ -1399,6 +1499,12 @@ const startSock = async (phoneOverride = null) => {
         const senderJidRaw = incomingMessage.key.remoteJid;
         const fromMeRaw = incomingMessage.key.fromMe;
         const messageId = incomingMessage.key.id;
+
+        if (mensagemJaProcessada(messageId)) {
+          logger.info(`♻️ [Idempotência] Evento repetido ignorado (${messageId}).`);
+          return;
+        }
+        marcarMensagemProcessada(messageId);
 
         const tipoBruto = incomingMessage.message ? Object.keys(incomingMessage.message)[0] : 'none';
         logger.info(`📩 [DEBUG INICIAL] id=${messageId || 'n/d'} from=${senderJidRaw || 'n/d'} fromMe=${!!fromMeRaw} type=${tipoBruto}`, {
@@ -1662,6 +1768,11 @@ const startSock = async (phoneOverride = null) => {
 
       // 🤖 Texto/PDF/imagem/vídeo/documento: quem orquestra e notifica o painel/admin é o Laravel
       const phoneNumber = senderJid.replace(/@.*$/, '').replace(/\D/g, '');
+      const iaLojista = String(CLIENT_ID || currentPhone || '').replace(/\D/g, '') || null;
+      if (!iaLojista) {
+        logger.error('❌ [IA] Sem CLIENT_ID/currentPhone para idempotência; o marcador persistente do Laravel continua sendo a garantia.');
+      }
+      const iaKey = (sufixo = '') => iaLojista ? `ia:${iaLojista}:${incomingMessage.key.id}${sufixo}` : undefined;
       const responderUrl = IA_RESPONDER_URL;
 
       if (!responderUrl || !WH_API_TOKEN) {
@@ -1709,19 +1820,19 @@ const startSock = async (phoneOverride = null) => {
       }
 
       if (replyText) {
-        await sendMessage(senderJid, replyText);
+        await sendMessage(senderJid, replyText, { idempotencyKey: iaKey() });
         logger.info(`✅ Resposta da IA (Laravel) enviada para ${senderJid}`);
       }
 
       // Intervalo humanizado entre as mensagens do mesmo turno (uma de cada vez, ~5s por padrão).
-      for (const extra of extrasResposta) {
+      for (const [indiceExtra, extra] of extrasResposta.entries()) {
         const textoExtra = extra === null || extra === undefined ? '' : String(extra).trim();
         if (textoExtra !== '') {
           if (IA_MESSAGE_DELAY_MS > 0) {
             await delayMs(IA_MESSAGE_DELAY_MS);
           }
           try {
-            await sendMessage(senderJid, textoExtra);
+            await sendMessage(senderJid, textoExtra, { idempotencyKey: iaKey(`:extra:${indiceExtra}`) });
           } catch (e) {
             logger.warn(`⚠️ [IA] Falha ao enviar mensagem extra: ${e.message}`);
           }
@@ -1734,8 +1845,17 @@ const startSock = async (phoneOverride = null) => {
     } catch (error) {
       logger.error(`❌ ERRO NO FLUXO DE ORQUESTRAÇÃO: ${error.message}`);
 
+      // Permite retry do gateway quando o turno falha antes de o Laravel responder.
+      if (incomingMessage?.key?.id) {
+        processedMessageIds.delete(incomingMessage.key.id);
+      }
+
       try {
-        await sendMessage(senderJid, "Desculpe, não consegui processar sua mensagem agora. Por favor, tente novamente em instantes ou aguarde um retorno da nossa equipe. 🙏");
+        const chaveBaseFallback = String(CLIENT_ID || currentPhone || '').replace(/\D/g, '');
+        const chaveFallback = chaveBaseFallback && incomingMessage?.key?.id
+          ? `ia:${chaveBaseFallback}:${incomingMessage.key.id}:fallback`
+          : undefined;
+        await sendMessage(senderJid, "Desculpe, não consegui processar sua mensagem agora. Por favor, tente novamente em instantes ou aguarde um retorno da nossa equipe. 🙏", { idempotencyKey: chaveFallback });
       } catch (sendError) {
         logger.error(`❌ Erro ao enviar mensagem de erro: ${sendError.message}`);
       }
@@ -1743,10 +1863,23 @@ const startSock = async (phoneOverride = null) => {
       })();
     }
   });
-  sock.ev.on("creds.update", saveCreds);
+  sock.ev.on("creds.update", (update) => {
+    // Nem socket substituído nem reset em andamento podem gravar credenciais.
+    if (generation !== socketGeneration || !credsWriteEnabled) return;
+    let promessa;
+    promessa = Promise.resolve(saveCreds(update))
+      .catch((e) => {
+        logger.warn(`⚠️ [Auth] Falha ao salvar credenciais: ${e.message}`);
+      })
+      .finally(() => {
+        pendingCredsWrites.delete(promessa);
+      });
+    pendingCredsWrites.add(promessa);
+  });
 
   // ✅ Confirmações de entrega/leitura: libera o monitor de envio travado
   sock.ev.on("messages.update", (updates) => {
+    if (generation !== socketGeneration) return;
     for (const { key } of updates) {
       if (key?.id && pendingAcks.has(key.id)) {
         clearPendingSend(key.id);
@@ -1760,6 +1893,7 @@ const startSock = async (phoneOverride = null) => {
   // O WhatsApp usa LIDs no protocolo multi-device. Quando contatos chegam,
   // guardamos o mapeamento LID → JID para resolver mensagens @lid.
   sock.ev.on('contacts.upsert', (contacts) => {
+    if (generation !== socketGeneration) return;
     let novos = 0;
     const syncLidUrl = WEBHOOK_URL.replace('/webhook', '/sync-lid');
     
@@ -1799,8 +1933,18 @@ const startSock = async (phoneOverride = null) => {
 };
 
 // --- Funções de Controle Exportadas ---
+const resetarSessaoInvalida = () => {
+  invalidSessionFailures = 0;
+  invalidSessionFirstAt = 0;
+  invalidSessionPaused = false;
+};
+
 const forceLogout = async () => {
   console.log("🚨 RESET MANUAL INICIADO!");
+
+  const inicioReset = Date.now();
+  const orcamentoMs = 14000;
+  const restante = () => Math.max(0, orcamentoMs - (Date.now() - inicioReset));
 
   manualStop = true;
   if (reconnectTimer) {
@@ -1809,41 +1953,153 @@ const forceLogout = async () => {
   }
   global.isConnecting = false; // ✅ Libera o flag global (permite novo /connect após reset)
 
+  let unlinked = false;
+  let socketError = null;
+
   if (globalSock) {
-    // Desvincula o aparelho para não deixar dispositivo fantasma na lista do celular.
-    // Timeout curto: um socket morto não pode travar o reset.
-    if (isSocketConnected) {
+    const sock = globalSock;
+    const registro = Boolean(sock.authState?.creds?.registered);
+    // A conexão pode estar marcada como fechada e o socket ainda aceitar o
+    // logout. Tentar sempre que houver credencial registrada; o timeout curto
+    // limita a espera e o resultado real é informado ao operador.
+    if (registro) {
       try {
-        await Promise.race([
-          Promise.resolve(globalSock.logout()),
-          new Promise((resolve) => setTimeout(resolve, 5000)),
+        const logout = Promise.resolve(sock.logout()).then(() => true).catch(() => false);
+        const venceu = await Promise.race([
+          logout,
+          delayMs(Math.min(5000, restante())).then(() => false),
         ]);
-      } catch { }
+        unlinked = venceu === true;
+        if (unlinked) {
+          logger.info('🔗 [Reset] Aparelho desvinculado.');
+        } else {
+          logger.warn('⚠️ [Reset] Aparelho não desvinculado; remoção manual necessária no celular.');
+        }
+      } catch (e) {
+        socketError = e?.message || String(e);
+      }
+    } else {
+      logger.info('ℹ️ [Reset] Sessão local sem credencial registrada; nada a desvincular.');
     }
-    try { globalSock.end(); } catch { }
+    try { sock.end(); } catch { }
     globalSock = null;
     isSocketConnected = false;
   }
 
+  // Invalida eventos do socket antigo imediatamente e bloqueia novas escritas.
+  socketGeneration += 1;
+  credsWriteEnabled = false;
+
   const phone = currentPhone || loadConfig();
-  if (phone) {
-    const sessionPath = path.join(BASE_AUTH_DIR, phone);
-    if (fs.existsSync(sessionPath)) {
+  const sessionPath = phone ? path.join(BASE_AUTH_DIR, phone) : null;
+
+  // Aguarda escritas já iniciadas antes de apagar (limite curto).
+  if (pendingCredsWrites.size > 0) {
+    await Promise.race([
+      Promise.allSettled([...pendingCredsWrites]),
+      delayMs(Math.min(3000, restante())),
+    ]);
+  }
+
+  const removerSessao = () => {
+    if (!sessionPath) return 0;
+    try {
+      if (!fs.existsSync(sessionPath)) return 0;
       fs.rmSync(sessionPath, { recursive: true, force: true });
+      return 1;
+    } catch (e) {
+      socketError = e?.message || String(e);
+      return -1;
     }
+  };
+
+  let removida = removerSessao();
+
+  // Verificação ativa: nenhum arquivo pode reaparecer depois da limpeza.
+  if (sessionPath && removida >= 0) {
+    let reinicios = 0;
+    let vazioDesde = null;
+    while (restante() > 0) {
+      let arquivos = 0;
+      try {
+        arquivos = fs.existsSync(sessionPath) ? fs.readdirSync(sessionPath).length : 0;
+      } catch (e) {
+        if (e?.code !== 'ENOENT') {
+          socketError = e?.message || String(e);
+          removida = -1;
+          break;
+        }
+      }
+
+      if (arquivos === 0) {
+        if (vazioDesde === null) vazioDesde = Date.now();
+        if (Date.now() - vazioDesde >= 3000) break;
+      } else {
+        vazioDesde = null;
+        if (reinicios >= 1) {
+          removida = -1;
+          socketError = `Sessão recriada após a limpeza (${arquivos} arquivo(s)).`;
+          break;
+        }
+        reinicios += 1;
+        try {
+          fs.rmSync(sessionPath, { recursive: true, force: true });
+          logger.warn(`🩹 [Reset] escrita tardia removida (${arquivos} arquivo(s)).`);
+        } catch (e) {
+          socketError = e?.message || String(e);
+          removida = -1;
+          break;
+        }
+      }
+      await delayMs(250);
+    }
+
+    if (removida >= 0) {
+      let restantes = 0;
+      try {
+        restantes = fs.existsSync(sessionPath) ? fs.readdirSync(sessionPath).length : 0;
+      } catch {
+        restantes = 0;
+      }
+      if (restantes > 0) {
+        removida = -1;
+        socketError = `Diretório da sessão não ficou vazio (${restantes} arquivo(s)).`;
+      }
+    }
+  }
+
+  reconnectAttempts = 0;
+  consecutiveFailures = 0;
+  recentOpens.length = 0;
+  invalidSessionFailures = 0;
+  invalidSessionFirstAt = 0;
+  invalidSessionPaused = false;
+  ultimoCodigoPareamento = 0;
+  reconexaoApos515 = false;
+
+  if (removida < 0) {
+    // Mantém a config/telefone para permitir nova tentativa de reset.
+    logger.error(`❌ [Reset] ${socketError || 'falha ao limpar a sessão.'}`);
+    return {
+      success: false,
+      unlinked,
+      message: `Reset não concluído: ${socketError || 'falha ao limpar a sessão.'}`,
+      error: socketError || 'falha ao limpar a sessão.',
+    };
   }
 
   removeConfig(); // APAGA A CONFIG DE NÚMERO
   currentPhone = null;
-  ultimoCodigoPareamento = 0;
-  reconexaoApos515 = false;
-  // Reset manual é um novo pareamento: não herda backoff nem alerta da tentativa anterior.
-  reconnectAttempts = 0;
-  consecutiveFailures = 0;
-  recentOpens.length = 0;
+  logger.info('✅ [Reset] Sessão local removida e verificada.');
 
   // Não chama startSock() aqui, deixa o sistema em STANDBY
-  return { success: true, message: "Sessão resetada. Chame /connect para novo pareamento." };
+  return {
+    success: true,
+    unlinked,
+    message: unlinked
+      ? "Sessão resetada e aparelho desvinculado. Chame /connect para novo pareamento."
+      : "Sessão local removida; o aparelho não pôde ser desvinculado. Remova o dispositivo antigo no celular e chame /connect.",
+  };
 };
 
 // Desconecta a instância. Por padrão mantém o aparelho vinculado (credenciais preservadas).
@@ -2062,4 +2318,4 @@ const shutdownSocket = async () => {
   }
 };
 
-module.exports = { sendMessage, marcarComoLida, startSock, isConnected, getCurrentPhone, forceLogout, disconnectSock, softRestart, getDiagnostics, shutdownSocket };
+module.exports = { sendMessage, marcarComoLida, startSock, isConnected, getCurrentPhone, forceLogout, disconnectSock, softRestart, getDiagnostics, shutdownSocket, resetarSessaoInvalida };

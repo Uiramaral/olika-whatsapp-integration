@@ -6,7 +6,7 @@ const cors = require('cors');
 const axios = require('axios');
 const NodeCache = require('node-cache');
 const authCache = new NodeCache({ stdTTL: 300 }); // Cache de 5 minutos
-const { startSock, sendMessage, isConnected, forceLogout, getCurrentPhone, softRestart, getDiagnostics, shutdownSocket } = require('./services/socket');
+const { startSock, sendMessage, isConnected, forceLogout, getCurrentPhone, softRestart, getDiagnostics, shutdownSocket, resetarSessaoInvalida } = require('./services/socket');
 const logger = require('./config/logger');
 
 const app = express();
@@ -188,7 +188,7 @@ app.get('/api/whatsapp/status', requireAuth, (req, res) => {
 
 // Função para buscar número do WhatsApp do banco de dados
 // IMPORTANTE: Prioriza sempre o banco de dados sobre variáveis de ambiente
-async function getWhatsAppPhone() {
+async function getWhatsAppPhone({ allowFallback = true } = {}) {
     const laravelApiUrl = process.env.LARAVEL_API_URL || 'https://devpedido.menuolika.com.br';
     const laravelApiKey = API_TOKEN_NODE;
     
@@ -226,7 +226,7 @@ async function getWhatsAppPhone() {
                         logger.error(`📋 Resposta: ${data}`);
                         logger.error(`🔑 Token enviado: ${laravelApiKey ? '***' + laravelApiKey.slice(-4) : 'não fornecido'}`);
                         logger.error(`⚠️ Defina WH_API_TOKEN no Railway com o mesmo valor do chave_api da instância no Laravel`);
-                        const fallback = process.env.WHATSAPP_PHONE || "5571987019420";
+                        const fallback = allowFallback ? (process.env.WHATSAPP_PHONE || "5571987019420") : null;
                         logger.warn(`⚠️ Usando número fallback devido a erro de autenticação: ${fallback}`);
                         resolve(fallback);
                         return;
@@ -236,7 +236,7 @@ async function getWhatsAppPhone() {
                     if (res.statusCode < 200 || res.statusCode >= 300) {
                         logger.error(`❌ Erro HTTP ${res.statusCode} ao buscar número do WhatsApp`);
                         logger.error(`📋 Resposta: ${data}`);
-                        const fallback = process.env.WHATSAPP_PHONE || "5571987019420";
+                        const fallback = allowFallback ? (process.env.WHATSAPP_PHONE || "5571987019420") : null;
                         logger.warn(`⚠️ Usando número fallback devido a erro HTTP: ${fallback}`);
                         resolve(fallback);
                         return;
@@ -251,7 +251,7 @@ async function getWhatsAppPhone() {
                         // ❌ Se houver erro na resposta JSON, não aceitar o número
                         if (settings.error) {
                             logger.error(`❌ Erro na resposta do Laravel: ${settings.error}`);
-                            const fallback = process.env.WHATSAPP_PHONE || "5571987019420";
+                            const fallback = allowFallback ? (process.env.WHATSAPP_PHONE || "5571987019420") : null;
                             logger.warn(`⚠️ Usando número fallback devido a erro na resposta: ${fallback}`);
                             resolve(fallback);
                             return;
@@ -269,14 +269,14 @@ async function getWhatsAppPhone() {
                             logger.warn(`📋 Tipo de whatsapp_phone: ${typeof settings.whatsapp_phone}`);
                             logger.warn(`📋 Valor: ${settings.whatsapp_phone}`);
                             // Se não tiver no banco, usar .env ou padrão
-                            const fallback = process.env.WHATSAPP_PHONE || "5571987019420";
+                            const fallback = allowFallback ? (process.env.WHATSAPP_PHONE || "5571987019420") : null;
                             logger.info(`📱 Usando número fallback: ${fallback} (fonte: ${process.env.WHATSAPP_PHONE ? '.env' : 'padrão'})`);
                             resolve(fallback);
                         }
                     } catch (e) {
                         logger.warn('Erro ao parsear resposta do Laravel:', e.message);
                         logger.warn(`📋 Dados recebidos: ${data}`);
-                        const fallback = process.env.WHATSAPP_PHONE || "5571987019420";
+                        const fallback = allowFallback ? (process.env.WHATSAPP_PHONE || "5571987019420") : null;
                         logger.info(`📱 Usando número fallback (erro parse): ${fallback}`);
                         resolve(fallback);
                     }
@@ -285,7 +285,7 @@ async function getWhatsAppPhone() {
             
             req.on('error', (error) => {
                 logger.warn(`⚠️ Erro ao buscar número do WhatsApp do Laravel: ${error.message}`);
-                const fallback = process.env.WHATSAPP_PHONE || "5571987019420";
+                const fallback = allowFallback ? (process.env.WHATSAPP_PHONE || "5571987019420") : null;
                 logger.info(`📱 Usando número fallback (erro conexão): ${fallback}`);
                 resolve(fallback);
             });
@@ -293,7 +293,7 @@ async function getWhatsAppPhone() {
             req.setTimeout(5000, () => {
                 req.destroy();
                 logger.warn('⏱️ Timeout ao buscar número do WhatsApp do Laravel (5s)');
-                const fallback = process.env.WHATSAPP_PHONE || "5571987019420";
+                const fallback = allowFallback ? (process.env.WHATSAPP_PHONE || "5571987019420") : null;
                 logger.info(`📱 Usando número fallback (timeout): ${fallback}`);
                 resolve(fallback);
             });
@@ -302,7 +302,7 @@ async function getWhatsAppPhone() {
         });
     } catch (error) {
         logger.warn('Erro ao buscar número do WhatsApp, usando fallback:', error.message);
-        const fallback = process.env.WHATSAPP_PHONE || "5571987019420";
+        const fallback = allowFallback ? (process.env.WHATSAPP_PHONE || "5571987019420") : null;
         logger.info(`📱 Usando número fallback (erro geral): ${fallback}`);
         return fallback;
     }
@@ -332,26 +332,77 @@ app.post('/api/whatsapp/clear-auth', requireAuth, async (req, res) => {
     try {
         logger.info('🗑️ Solicitação de limpeza de credenciais recebida');
         
-        const { startSock } = require('./services/socket');
         const fs = require('fs').promises;
         const path = require('path');
-        
-        // Buscar número do WhatsApp
-        const whatsappPhone = await getWhatsAppPhone();
+
         const SESSION_BASE_DIR = path.resolve(process.cwd(), "auth_info_baileys");
-        const SESSION_PATH = path.resolve(SESSION_BASE_DIR, whatsappPhone);
-        
+        const local = String(getCurrentPhone() || '').replace(/\D/g, '');
+        const settings = await getWhatsAppPhone({ allowFallback: false });
+        const settingsClean = settings ? String(settings).replace(/\D/g, '') : null;
+
+        if (!local) {
+            return res.status(409).json({
+                success: false,
+                error: 'NO_ACTIVE_SESSION',
+                message: 'Nenhuma sessão ativa local. Use Conectar para parear antes de resetar.',
+            });
+        }
+
+        if (settingsClean && settingsClean !== local) {
+            return res.status(409).json({
+                success: false,
+                error: 'NUMBER_MISMATCH',
+                message: `O número das configurações (${settingsClean}) difere da sessão ativa (${local}). Ajuste o número ou reconecte antes de resetar.`,
+            });
+        }
+
+        if (!/^\d{10,15}$/.test(local)) {
+            return res.status(400).json({
+                success: false,
+                error: 'NUMERO_INVALIDO',
+                message: 'Número da sessão inválido para reset.',
+            });
+        }
+
+        const SESSION_PATH = path.resolve(SESSION_BASE_DIR, local);
+        if (!SESSION_PATH.startsWith(SESSION_BASE_DIR + path.sep)) {
+            return res.status(400).json({
+                success: false,
+                error: 'CAMINHO_INVALIDO',
+                message: 'Caminho da sessão fora do diretório permitido.',
+            });
+        }
+
+        const lerArquivos = async (diretorio) => {
+            try {
+                return await fs.readdir(diretorio);
+            } catch {
+                return [];
+            }
+        };
+
+        const arquivosAntes = (await lerArquivos(SESSION_PATH)).length;
+
         // Limpar todos os arquivos da sessão
         try {
             // Forçar o encerramento do socket em memória
+            let resetResult = null;
             try {
                 const { forceLogout } = require('./services/socket');
-                await forceLogout();
+                resetResult = await forceLogout();
             } catch(e) { }
 
-            // Remover o diretório inteiro e recriar
-            await fs.rm(SESSION_PATH, { recursive: true, force: true }).catch(() => {});
-            let deletedCount = 1;
+            if (resetResult && resetResult.success === false) {
+                return res.status(500).json({
+                    success: false,
+                    error: resetResult.message || 'Falha ao resetar a sessão.',
+                    message: resetResult.message || 'Falha ao resetar a sessão.',
+                    unlinked: resetResult.unlinked === true,
+                });
+            }
+
+            const arquivosDepois = (await lerArquivos(SESSION_PATH)).length;
+            const deletedCount = Math.max(0, arquivosAntes - arquivosDepois);
             
             // Limpar estado global
             global.sock = null;
@@ -366,7 +417,8 @@ app.post('/api/whatsapp/clear-auth', requireAuth, async (req, res) => {
             res.json({
                 success: true,
                 message: `Credenciais limpas com sucesso. ${deletedCount} arquivo(s) removido(s).`,
-                deleted_files: deletedCount
+                deleted_files: deletedCount,
+                unlinked: resetResult?.unlinked === true
             });
         } catch (error) {
             logger.error('Erro ao limpar credenciais:', error);
@@ -415,6 +467,7 @@ app.post('/api/whatsapp/connect', requireAuth, async (req, res) => {
         global.isConnecting = true;
         
         // Inicia ou configura o número e tenta gerar o código
+        resetarSessaoInvalida();
         await startSock(phone);
         
         // 🆕 Aguardar até 8 segundos pelo código de pareamento (3s delay + 5s margem)
@@ -575,6 +628,7 @@ app.get('/instance/connect/:instance', requireAuth, async (req, res) => {
     }
     
     try {
+        resetarSessaoInvalida();
         await startSock();
         res.json({ 
             success: true, 
