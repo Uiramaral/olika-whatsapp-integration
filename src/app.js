@@ -95,7 +95,7 @@ async function carregarCliente() {
  * ✅ NOVO: Verifica se deve carregar módulos de IA
  */
 function deveCarregarIA() {
-    return global.client && global.client.has_ia && global.client.plan === 'ia';
+    return Boolean(global.client && (global.client.has_ia === true || global.client.plan === 'ia'));
 }
 
 // Middleware de Segurança para endpoints protegidos (Validação no banco via Laravel)
