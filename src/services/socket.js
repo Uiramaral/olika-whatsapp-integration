@@ -928,9 +928,30 @@ const tratarMensagemHumanaExterna = async (incomingMessage, upsertType) => {
   const messageId = incomingMessage?.key?.id || null;
   const senderJidRaw = incomingMessage?.key?.remoteJid;
 
-  if (upsertType && upsertType !== 'notify') {
-    logger.info(`⏭️ [fromMe] Evento histórico ignorado (type=${upsertType}, id=${messageId}).`);
+  // Mensagens enviadas pelo celular chegam como "append" (sincronização de
+  // outro dispositivo), não como "notify". Antes, todo append era tratado
+  // como histórico e descartado — por isso respostas do dono não apareciam
+  // na Central. Aceita append recente; histórico antigo continua bloqueado.
+  const timestampMs = (() => {
+    const raw = incomingMessage?.messageTimestamp;
+    if (raw === null || typeof raw === 'undefined') return 0;
+    if (typeof raw === 'number') return raw * 1000;
+    if (typeof raw.toNumber === 'function') return raw.toNumber() * 1000;
+    if (typeof raw.low === 'number') return (raw.low >>> 0) * 1000;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n * 1000 : 0;
+  })();
+  const idadeMs = timestampMs > 0 ? Date.now() - timestampMs : Number.POSITIVE_INFINITY;
+  const JANELA_APPEND_RECENTE_MS = 15 * 60 * 1000;
+  const appendRecente = upsertType === 'append' && idadeMs >= 0 && idadeMs <= JANELA_APPEND_RECENTE_MS;
+
+  if (upsertType && upsertType !== 'notify' && !appendRecente) {
+    logger.info(`⏭️ [fromMe] Evento histórico ignorado (type=${upsertType}, idade=${Number.isFinite(idadeMs) ? Math.round(idadeMs / 1000) + 's' : 'n/d'}, id=${messageId}).`);
     return;
+  }
+
+  if (appendRecente) {
+    logger.info(`♻️ [fromMe] Evento append recente aceito (${Math.round(idadeMs / 1000)}s, id=${messageId}).`);
   }
 
   if (!incomingMessage?.message) {
