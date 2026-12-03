@@ -1504,7 +1504,6 @@ const startSock = async (phoneOverride = null) => {
           logger.info(`♻️ [Idempotência] Evento repetido ignorado (${messageId}).`);
           return;
         }
-        marcarMensagemProcessada(messageId);
 
         const tipoBruto = incomingMessage.message ? Object.keys(incomingMessage.message)[0] : 'none';
         logger.info(`📩 [DEBUG INICIAL] id=${messageId || 'n/d'} from=${senderJidRaw || 'n/d'} fromMe=${!!fromMeRaw} type=${tipoBruto}`, {
@@ -1516,14 +1515,19 @@ const startSock = async (phoneOverride = null) => {
         // 📦 Guarda no store para o getMessage (retry/descriptografia)
         storeMessage(incomingMessage.key, incomingMessage.message);
 
-        if (fromMeRaw) {
-          await tratarMensagemHumanaExterna(incomingMessage, upsertType);
+        // Filtro essencial: evento sem conteúdo é um stub de decriptação.
+        // NÃO marca como processado: a reentrega com o conteúdo precisa passar.
+        if (!incomingMessage.message) {
+          logger.info(`⏭️ [FILTRO 1] Ignorada: fromMe=${fromMeRaw}, hasMessage=${!!incomingMessage.message}`);
           return;
         }
 
-        // Filtro essencial para ignorar eventos recebidos sem corpo
-        if (!incomingMessage.message) {
-          logger.info(`⏭️ [FILTRO 1] Ignorada: fromMe=${fromMeRaw}, hasMessage=${!!incomingMessage.message}`);
+        // Só marca depois de confirmar que há conteúdo; um evento vazio não pode
+        // bloquear a reentrega com o texto (caso da conversa do anúncio).
+        marcarMensagemProcessada(messageId);
+
+        if (fromMeRaw) {
+          await tratarMensagemHumanaExterna(incomingMessage, upsertType);
           return;
         }
 
@@ -1571,6 +1575,16 @@ const startSock = async (phoneOverride = null) => {
           ultimasRecebidasPorJid.set(senderJid, { id: incomingMessage.key.id, at: Date.now() });
         }
         logger.info(`📞 [FILTRO 3] Mensagem válida de: ${senderPhone} (JID: ${senderJid})`);
+
+        // 📣 Referral de anúncio click-to-WhatsApp (Instagram/Facebook): preserva a
+        // origem para o Laravel registrar o clique e contextualizar a IA.
+        const referralAnuncio = incomingMessage.message?.contextInfo?.externalAdReply
+          || incomingMessage.message?.contextInfo?.referral
+          || incomingMessage.message?.externalAdReply
+          || null;
+        if (referralAnuncio) {
+          logger.info(`📣 [Anúncio] Referral recebido de ${senderPhone}.`);
+        }
 
         // 📲 ALERTA AO ADMINISTRADOR COM JANELA DE SILÊNCIO (30 min por contato)
         const adminPhoneClean = ADMIN_NOTIFY_PHONE.replace(/\D/g, '');
@@ -1683,6 +1697,7 @@ const startSock = async (phoneOverride = null) => {
         message_type: messageType,
         push_name: pushName,
         message_id: incomingMessage.key.id, // ID único para deduplicação
+        ...(referralAnuncio ? { referral: referralAnuncio } : {}),
         token: WH_API_TOKEN
       };
       logger.info(`📡 [WEBHOOK] Enviando para Laravel (IA desabilitada)`, { url: WEBHOOK_URL, phone: webhookPayload.phone });
@@ -1715,6 +1730,7 @@ const startSock = async (phoneOverride = null) => {
       message_type: messageTypePreview,
       push_name: pushNamePreview,
       message_id: incomingMessage.key.id, // ID único para deduplicação
+      ...(referralAnuncio ? { referral: referralAnuncio } : {}),
       token: WH_API_TOKEN
     };
     logger.info(`📡 [WEBHOOK] Enviando para Laravel (IA habilitada - pré-processamento)`, { url: WEBHOOK_URL, phone: webhookPayloadAi.phone });
@@ -1783,7 +1799,8 @@ const startSock = async (phoneOverride = null) => {
         mensagem: payload || (type === 'imagem' ? '[Imagem recebida]' : ''),
         telefone: phoneNumber,
         message_id: incomingMessage.key.id,
-        message_type: messageTypePreview
+        message_type: messageTypePreview,
+        ...(referralAnuncio ? { referral: referralAnuncio } : {})
       };
       if (temImagem) {
         iaPayload.imagem_base64 = image.base64;
