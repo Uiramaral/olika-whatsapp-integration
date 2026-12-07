@@ -15,13 +15,54 @@ const axios = require('axios');
 const NodeCache = require("node-cache");
 const crypto = require("crypto");
 const logger = require('../config/logger');
-const { extractDataForAI } = require('../utils/ai_processor');
+const { extractDataForAI, mediaToBuffer } = require('../utils/ai_processor');
 const { getContentType, extractMessageContent } = require('@whiskeysockets/baileys');
 
 // Configurações
 const BASE_AUTH_DIR = path.resolve(__dirname, "..", "..", "auth_info_baileys");
 const CONFIG_FILE = path.join(BASE_AUTH_DIR, "session_config.json");
 const WEBHOOK_URL = process.env.WEBHOOK_URL || "https://devpedido.menuolika.com.br/api/whatsapp/webhook";
+const MIDIA_MAX_BYTES = parseInt(process.env.MIDIA_MAX_BYTES || '5242880', 10);
+const MIDIA_TIPOS = ['imageMessage', 'audioMessage', 'videoMessage', 'documentMessage', 'stickerMessage'];
+
+// Envia ao Laravel a mídia recebida do cliente, depois do webhook da mensagem
+// (a linha da mensagem já existe). Falha aqui nunca afeta o atendimento.
+async function enviarMidiaRecebida(incomingMessage, senderJid) {
+  try {
+    // Desembrulha temporária, visualização única e documento com legenda
+    // (função que já existe no socket.js).
+    let conteudoMsg = desempacotarConteudoMensagem(incomingMessage.message) || incomingMessage.message || {};
+    if (conteudoMsg.documentWithCaptionMessage?.message) {
+      conteudoMsg = conteudoMsg.documentWithCaptionMessage.message;
+    }
+    const tipo = getContentType(conteudoMsg);
+    if (!MIDIA_TIPOS.includes(tipo)) {
+      return;
+    }
+    const meta = conteudoMsg[tipo] || {};
+    const buffer = await mediaToBuffer(conteudoMsg);
+    if (!buffer || buffer.length === 0 || buffer.length > MIDIA_MAX_BYTES) {
+      logger.info(`📎 [MÍDIA] Ignorada (${tipo}, ${buffer ? buffer.length : 0} bytes).`);
+      return;
+    }
+    await axios.post(WEBHOOK_URL.replace('/webhook', '/midia'), {
+      message_id: incomingMessage.key.id,
+      phone: senderJid,
+      mime: String(meta.mimetype || '').split(';')[0].trim(),
+      nome: meta.fileName || null,
+      base64: buffer.toString('base64'),
+      token: WH_API_TOKEN
+    }, {
+      headers: { 'X-API-Token': WH_API_TOKEN, 'Content-Type': 'application/json' },
+      timeout: 30000,
+      maxBodyLength: Infinity,
+      maxContentLength: Infinity
+    });
+    logger.info(`📎 [MÍDIA] Enviada ao Laravel (${tipo}).`);
+  } catch (e) {
+    logger.warn(`⚠️ [MÍDIA] Falha ao enviar mídia: ${e.message}`);
+  }
+}
 
 // 📲 Alerta ao administrador quando um cliente manda mensagem.
 // Cooldown persistido em arquivo (sobrevive a reinícios) e por contato normalizado.
@@ -1730,7 +1771,10 @@ const startSock = async (phoneOverride = null) => {
         },
         timeout: 5000
       })
-        .then(() => logger.info(`✅ [WEBHOOK] Enviado com sucesso para Laravel`))
+        .then(() => {
+          logger.info(`✅ [WEBHOOK] Enviado com sucesso para Laravel`);
+          enviarMidiaRecebida(incomingMessage, senderJid);
+        })
         .catch((e) => logger.error('❌ [WEBHOOK] Erro ao enviar para Laravel:', e.message));
       return;
     }
@@ -1763,7 +1807,10 @@ const startSock = async (phoneOverride = null) => {
       },
       timeout: 5000
     })
-      .then(() => logger.info(`✅ [WEBHOOK] Pré-notificação enviada com sucesso para Laravel`))
+      .then(() => {
+        logger.info(`✅ [WEBHOOK] Pré-notificação enviada com sucesso para Laravel`);
+        enviarMidiaRecebida(incomingMessage, senderJid);
+      })
       .catch((e) => logger.warn('⚠️ [WEBHOOK] Erro ao pré-notificar Laravel:', e.message));
 
     try {
@@ -2239,6 +2286,26 @@ const marcarComoLida = async (jid, messageIds = []) => {
   }
 };
 
+// Conteúdo do envio: texto puro ou mídia (a mensagem vira legenda).
+function montarConteudoEnvio(texto, midia) {
+  if (!midia || !midia.base64) {
+    return { text: texto };
+  }
+  const buffer = Buffer.from(String(midia.base64), 'base64');
+  const mime = String(midia.mime || '').toLowerCase().split(';')[0].trim();
+  const legenda = texto && String(texto).trim() !== '' ? String(texto) : undefined;
+  if (mime.startsWith('image/')) {
+    return { image: buffer, mimetype: mime, caption: legenda };
+  }
+  if (mime.startsWith('video/')) {
+    return { video: buffer, mimetype: mime, caption: legenda };
+  }
+  if (mime.startsWith('audio/')) {
+    return { audio: buffer, mimetype: mime };
+  }
+  return { document: buffer, mimetype: mime || 'application/octet-stream', fileName: midia.nome || 'arquivo', caption: legenda };
+}
+
 const sendMessage = async (phone, message, options = {}) => {
   if (!globalSock || !isSocketConnected) throw new Error("Offline");
 
@@ -2295,7 +2362,7 @@ const sendMessage = async (phone, message, options = {}) => {
       }
     }
 
-    const sent = await globalSock.sendMessage(destinoJid, { text: message }, sendOptions);
+    const sent = await globalSock.sendMessage(destinoJid, montarConteudoEnvio(message, options?.midia), sendOptions);
 
     if (sent?.key?.id) {
       systemSentCache.set(sent.key.id, true);

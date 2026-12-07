@@ -11,7 +11,7 @@ const logger = require('./config/logger');
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: '10mb' }));
 
 // Railway usa porta 8080 por padrão - usar ?? em vez de || para não tratar 0 como falsy
 const PORT = process.env.PORT ?? 8080;
@@ -503,22 +503,24 @@ app.post('/api/whatsapp/connect', requireAuth, async (req, res) => {
 // Enviar mensagem manualmente
 app.post('/api/whatsapp/send', requireAuth, async (req, res) => {
     try {
-        const { number, message, idempotencyKey, marcarLeitura, quotedMessageId } = req.body;
-        if (!number || !message) {
+        const { number, message, idempotencyKey, marcarLeitura, quotedMessageId, midia } = req.body;
+        if (!number || (!message && !(midia && midia.base64))) {
             return res.status(400).json({ error: 'Número e mensagem são obrigatórios.' });
         }
 
         const result = await sendMessage(number, message, {
             idempotencyKey,
             marcarLeitura: !!marcarLeitura,
-            quotedId: quotedMessageId || null
+            quotedId: quotedMessageId || null,
+            midia: midia && midia.base64 ? midia : null
         });
         res.json({
             success: true,
             number,
             message,
             messageId: result.messageId,
-            deduplicated: !!result.deduplicated
+            deduplicated: !!result.deduplicated,
+            midia: !!(midia && midia.base64)
         });
     } catch (err) {
         logger.error('Erro ao enviar mensagem:', err);

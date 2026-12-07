@@ -180,4 +180,4 @@ function formatOrderMessagePayload(messageContent, details) {
     return lines.join('\n');
 }
 
-module.exports = { extractDataForAI, formatOrderMessagePayload };
+module.exports = { extractDataForAI, formatOrderMessagePayload, mediaToBuffer };
