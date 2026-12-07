@@ -1599,10 +1599,11 @@ const startSock = async (phoneOverride = null) => {
 
         // 📣 Referral de anúncio click-to-WhatsApp (Instagram/Facebook): preserva a
         // origem para o Laravel registrar o clique e contextualizar a IA.
-        const referralAnuncio = incomingMessage.message?.contextInfo?.externalAdReply
-          || incomingMessage.message?.contextInfo?.referral
-          || incomingMessage.message?.externalAdReply
-          || null;
+        const conteudoAnuncio = desempacotarConteudoMensagem(incomingMessage.message) || {};
+        const tipoAnuncio = getContentType(conteudoAnuncio);
+        const ctxAnuncio = (tipoAnuncio && conteudoAnuncio[tipoAnuncio]?.contextInfo) || conteudoAnuncio.contextInfo || null;
+        const adBruto = ctxAnuncio?.externalAdReply || ctxAnuncio?.referral || null;
+        const referralAnuncio = adBruto ? (({ thumbnail, ...resto }) => resto)(adBruto) : null;
         if (referralAnuncio) {
           logger.info(`📣 [Anúncio] Referral recebido de ${senderPhone}.`);
         }
