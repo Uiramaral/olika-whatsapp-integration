@@ -30,6 +30,13 @@ assert.equal(typeof ledger.sendMessageAck, 'undefined');
 ledger.registrarSemAlvo();
 assert.equal(ledger.snapshot().ack_missing_target, 1);
 
+// 2b. ACK de status: contadores próprios, sem alterar os demais.
+ledger.registrarStatusEnviado();
+ledger.registrarStatusFalha();
+assert.equal(ledger.snapshot().ack_status_sent, 1);
+assert.equal(ledger.snapshot().ack_status_failed, 1);
+assert.equal(ledger.snapshot().ack_missing_target, 1);
+
 // 3. Repetição dentro do TTL: incrementa charges/repetido e preserva firstAt.
 agora = 1500;
 ledger.registrarCobranca('A', { classe: 'status', tipo: 'text' });

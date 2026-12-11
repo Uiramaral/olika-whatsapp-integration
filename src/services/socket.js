@@ -18,6 +18,7 @@ const logger = require('../config/logger');
 const { extractDataForAI, mediaToBuffer } = require('../utils/ai_processor');
 const { getContentType, extractMessageContent, binaryNodeToString } = require('@whiskeysockets/baileys');
 const { criarLedgerAck, serializarStanzaMeta, registrarDiagnosticoTags } = require('./ack-diagnostico');
+const { criarGerenciadorAckStatus, registrarAckStatus } = require('./ack-status');
 
 // Configurações
 const BASE_AUTH_DIR = path.resolve(__dirname, "..", "..", "auth_info_baileys");
@@ -361,6 +362,23 @@ const ACK_LEDGER_MAX = 5000;
 const ackLedger = criarLedgerAck({ ttlMs: ACK_LEDGER_TTL_MS, max: ACK_LEDGER_MAX });
 const TAGS_DIAGNOSTICO_ENTRADA = ['status', 'presence', 'notification', 'receipt', 'call', 'ib', 'iq'];
 
+// ACK de status recebido sob o tag `status` (change corrigir-ack-status-rota-gateway).
+// O ACK deriva do nó real; o gerenciador persiste entre reconexões.
+const ACK_STATUS_MESSAGES = !['false', '0', 'off'].includes(String(process.env.ACK_STATUS_MESSAGES || '').toLowerCase());
+const ACK_STATUS_MAX_RETRIES = Math.max(0, parseInt(process.env.ACK_STATUS_MAX_RETRIES || '2', 10) || 0);
+const ACK_STATUS_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
+const ACK_STATUS_SENT_TTL_MS = 24 * 60 * 60 * 1000;
+const ACK_STATUS_CACHE_MAX = 5000;
+let ackStatusManager = null;
+let socketParaAckStatus = null;
+const enviarAckStatus = (node) => {
+  const s = socketParaAckStatus;
+  if (!s || typeof s.sendMessageAck !== 'function') {
+    throw new Error('sendMessageAck indisponível');
+  }
+  return s.sendMessageAck(node);
+};
+
 // Idempotência local: reduz chamadas duplicadas ao Laravel. Não descarta
 // mensagens por idade; a defesa principal é o claim persistente no banco.
 const PROCESSED_MESSAGE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -500,6 +518,7 @@ const limparCachesDiagnostico = () => {
     if (agora - item.at > STUCK_ID_TTL_MS) stuckMessageIds.delete(id);
   }
   ackLedger.reconciliar(new Set(processedMessageIds.keys()), agora);
+  if (ackStatusManager) ackStatusManager.prune();
 };
 
 setInterval(limparCachesDiagnostico, 10 * 60 * 1000).unref();
@@ -507,7 +526,7 @@ setInterval(limparCachesDiagnostico, 10 * 60 * 1000).unref();
 // Registra o diagnóstico de mensagens brutas e a liberação de mensagem presa.
 // - CB:message: guarda o nó por id (antes da descriptografia) e libera ids presos.
 // - CB:stream:error: extrai o id do ACK cobrado e tenta liberar imediatamente.
-const registrarDiagnosticoRaw = (sock) => {
+const registrarDiagnosticoRaw = (sock, ackStatus) => {
   try {
     const ws = sock?.ws;
     if (!ws || typeof ws.on !== 'function') return;
@@ -532,7 +551,7 @@ const registrarDiagnosticoRaw = (sock) => {
         logger.info(`📥 [RAW] tag=message id=${id} from=${node.attrs.from || 'n/d'} type=${node.attrs.type || 'n/d'} participant=${node.attrs.participant || 'n/d'}`);
       }
 
-      if (ACK_STUCK_MESSAGES && stuckMessageIds.has(id)) {
+      if (ACK_STUCK_MESSAGES && stuckMessageIds.has(id) && !(ackStatus && (ackStatus.temNode(id) || ackStatus.foiEnviado(id)))) {
         const meta = stuckMessageIds.get(id);
         logger.warn(`🩹 [ACK] Tentando liberar mensagem presa id=${id} from=${node.attrs.from || 'n/d'} type=${node.attrs.type || 'n/d'} (${meta?.motivo || 'stream:error'}).`);
         try {
@@ -583,6 +602,17 @@ const registrarDiagnosticoRaw = (sock) => {
         });
 
         logger.warn(`🧩 [ACK] Servidor cobrando ACK da mensagem id=${id}${tipo ? ` type=${tipo}` : ''} | ackAttrs=${JSON.stringify(attrsAck)} | nodeAttrs=${JSON.stringify(attrsNo)} | charges=${entradaLedger?.charges || 0} | connected=${isSocketConnected} | ack=${JSON.stringify(ackLedger.snapshot())}`);
+
+        if (ackStatus && ackStatus.foiEnviado(id) && !ackStatus.temNode(id)) {
+          logger.info(`🧩 [ACK] Status ${id} já ACKado; cobrança ignorada.`);
+          return;
+        }
+
+        if (ackStatus && ackStatus.temNode(id)) {
+          const resultadoStatus = ackStatus.retry(id);
+          logger.info(`🧩 [ACK] Status ${id}: retry=${resultadoStatus}.`);
+          return;
+        }
 
         if (!ACK_STUCK_MESSAGES) {
           ackLedger.registrarSemAlvo();
@@ -1266,7 +1296,35 @@ const startSock = async (phoneOverride = null) => {
   });
 
   // Diagnóstico de mensagens brutas + liberação de mensagem presa (ACK).
-  registrarDiagnosticoRaw(sock);
+  socketParaAckStatus = sock;
+  const ackStatusAtivo = ACK_STATUS_MESSAGES && typeof sock.sendMessageAck === 'function';
+  if (!ACK_STATUS_MESSAGES) {
+    logger.info('🩹 [ACK] ACK de status: desativado por ACK_STATUS_MESSAGES.');
+  } else if (typeof sock.sendMessageAck !== 'function') {
+    logger.warn('⚠️ [ACK] ACK de status: sendMessageAck indisponível; desativado sem derrubar.');
+  } else {
+    logger.info(`🩹 [ACK] ACK de status: ativo | maxRetries=${ACK_STATUS_MAX_RETRIES}.`);
+  }
+  if (!ackStatusManager) {
+    ackStatusManager = criarGerenciadorAckStatus({
+      ativo: ackStatusAtivo,
+      sendAck: enviarAckStatus,
+      maxRetries: ACK_STATUS_MAX_RETRIES,
+      ttlMs: ACK_STATUS_CACHE_TTL_MS,
+      ackTtlMs: ACK_STATUS_SENT_TTL_MS,
+      max: ACK_STATUS_CACHE_MAX,
+      onSent: (id, node) => {
+        ackLedger.registrarStatusEnviado();
+        logger.info(`🩹 [ACK] Status ACK enviado id=${id} from=${node.attrs?.from || 'n/d'} type=${node.attrs?.type || 'n/d'} | connected=${isSocketConnected} | ${JSON.stringify(ackLedger.snapshot())}`);
+      },
+      onFailed: (id, node, e) => {
+        ackLedger.registrarStatusFalha();
+        logger.warn(`⚠️ [ACK] Status ACK falhou id=${id} from=${node.attrs?.from || 'n/d'}: ${e.message} | connected=${isSocketConnected} | ${JSON.stringify(ackLedger.snapshot())}`);
+      },
+    });
+  }
+  registrarAckStatus(sock.ws, ackStatusManager);
+  registrarDiagnosticoRaw(sock, ackStatusManager);
 
   // Geração do Código de Pareamento
   if (!sock.authState.creds.registered) {

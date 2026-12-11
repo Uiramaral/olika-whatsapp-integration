@@ -13,6 +13,8 @@ function criarLedgerAck({ ttlMs = TTL_PADRAO_MS, max = MAX_PADRAO, agora = () =>
     stream_error_ack: 0,
     ack_missing_target: 0,
     ack_id_repetido: 0,
+    ack_status_sent: 0,
+    ack_status_failed: 0,
   };
 
   const registrarCobranca = (id, { classe = null, tipo = null, motivo = 'stream:error' } = {}) => {
@@ -50,6 +52,14 @@ function criarLedgerAck({ ttlMs = TTL_PADRAO_MS, max = MAX_PADRAO, agora = () =>
     contadores.ack_missing_target += 1;
   };
 
+  const registrarStatusEnviado = () => {
+    contadores.ack_status_sent += 1;
+  };
+
+  const registrarStatusFalha = () => {
+    contadores.ack_status_failed += 1;
+  };
+
   const reconciliar = (idsEntregues = new Set(), t = agora()) => {
     for (const [id, item] of entradas) {
       if (idsEntregues.has(id)) item.entregue = true;
@@ -65,7 +75,7 @@ function criarLedgerAck({ ttlMs = TTL_PADRAO_MS, max = MAX_PADRAO, agora = () =>
 
   const listar = () => [...entradas.entries()].map(([id, item]) => ({ id, ...item }));
 
-  return { registrarCobranca, registrarSemAlvo, reconciliar, snapshot, listar, contadores };
+  return { registrarCobranca, registrarSemAlvo, registrarStatusEnviado, registrarStatusFalha, reconciliar, snapshot, listar, contadores };
 }
 
 function serializarStanzaMeta(node, binaryNodeToString) {
